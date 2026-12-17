@@ -1,0 +1,95 @@
+name: Build Livecut AU
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        juce: ["7.0.12", "6.1.6"]
+    steps:
+      - name: Get Livecut source
+        run: |
+          git clone https://github.com/drakh/Livecut-GUI.git src
+          git -C src checkout 28feb08ebe84f5ff1bfb9f4b8bc5a768036d2d99
+
+      - name: Get JUCE ${{ matrix.juce }}
+        run: |
+          curl -fL -o juce.zip "https://github.com/juce-framework/JUCE/releases/download/${{ matrix.juce }}/juce-${{ matrix.juce }}-osx.zip"
+          unzip -q juce.zip
+          ls JUCE
+
+      - name: Patch project (AU on, Xcode exporter, universal binary)
+        run: |
+          python3 - <<'EOF'
+          import os, re
+          ws = os.environ["GITHUB_WORKSPACE"]
+          path = os.path.join(ws, "src", "Livecut.jucer")
+          s = open(path, encoding="utf-8").read()
+          s = s.replace('buildAU="0"', 'buildAU="1"')
+          s = s.replace('useGlobalPath="1"', 'useGlobalPath="0"')
+          modules = re.findall(r'<MODULE id="([^"]+)"', s)
+          paths = "\n".join('        <MODULEPATH id="%s" path="%s/JUCE/modules"/>' % (m, ws) for m in modules)
+          exporter = (
+              '<EXPORTFORMATS>\n'
+              '    <XCODE_MAC targetFolder="Builds/MacOSX">\n'
+              '      <CONFIGURATIONS>\n'
+              '        <CONFIGURATION isDebug="1" name="Debug" osxArchitecture="64BitUniversal"/>\n'
+              '        <CONFIGURATION isDebug="0" name="Release" osxArchitecture="64BitUniversal"/>\n'
+              '      </CONFIGURATIONS>\n'
+              '      <MODULEPATHS>\n' + paths + '\n      </MODULEPATHS>\n'
+              '    </XCODE_MAC>\n'
+              '  </EXPORTFORMATS>'
+          )
+          s, n = re.subn(r'<EXPORTFORMATS>.*?</EXPORTFORMATS>', lambda m: exporter, s, flags=re.S)
+          assert n == 1, "EXPORTFORMATS block not found"
+          open(path, "w", encoding="utf-8").write(s)
+          print("patched", path)
+          EOF
+
+      - name: Generate Xcode project with Projucer
+        run: |
+          JUCE/Projucer.app/Contents/MacOS/Projucer --resave src/Livecut.jucer
+          ls src/Builds/MacOSX
+
+      - name: Build AU (Apple Silicon + Intel)
+        working-directory: src/Builds/MacOSX
+        run: |
+          xcodebuild -list
+          SCHEME=$(xcodebuild -list | grep -E ' - AU$' | head -1 | sed 's/^ *//')
+          echo "Scheme: $SCHEME"
+          xcodebuild -scheme "$SCHEME" -configuration Release \
+            ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Check and package
+        run: |
+          COMP=$(find src/Builds/MacOSX/build -name "*.component" -maxdepth 4 | head -1)
+          echo "Built: $COMP"
+          test -n "$COMP"
+          echo "Architectures:"
+          lipo -archs "$COMP"/Contents/MacOS/*
+          codesign --force --deep -s - "$COMP"
+          codesign -dv "$COMP" 2>&1 | head -5
+          mkdir -p out
+          ditto -c -k --keepParent "$COMP" "out/Livecut-AU-JUCE-${{ matrix.juce }}.zip"
+          ls -l out
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          rm -rf ~/Library/Audio/Plug-Ins/Components/Livecut.component
+          cp -R "$COMP" ~/Library/Audio/Plug-Ins/Components/
+
+      - name: AU validation (information only)
+        continue-on-error: true
+        run: |
+          timeout 180 auval -v aufx lvct MDSP
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: Livecut-AU-JUCE-${{ matrix.juce }}
+          path: out/*.zip
+          if-no-files-found: error
